@@ -30,6 +30,7 @@ GITHUB_USERNAME="${GITHUB_USERNAME:-}"
 DRY_RUN=false
 VERBOSE=false
 RESUME=false
+YES=false
 
 # Colors for output
 RED='\033[0;31m'
@@ -648,13 +649,15 @@ main() {
     
     create_repository_map "$search_dir"
     
-    if [[ $DRY_RUN == false ]]; then
+    if [[ $DRY_RUN == false ]] && [[ $YES == false ]]; then
         read -p "Proceed with migration? (y/N): " -n 1 -r
         echo
         if [[ ! $REPLY =~ ^[Yy]$ ]]; then
             log_info "Migration cancelled by user"
             return 0
         fi
+    elif [[ $YES == true ]] && [[ $DRY_RUN == false ]]; then
+        log_info "Auto-confirming migration (--yes flag used)"
     fi
     
     process_repositories
@@ -686,6 +689,7 @@ OPTIONS:
     --dry-run       Show what would be done without making changes
     --verbose       Enable verbose output
     --resume        Resume from previous incomplete run
+    --yes           Automatically answer yes to prompts (non-interactive mode)
     --help          Show this help message
 
 ENVIRONMENT VARIABLES:
@@ -698,6 +702,9 @@ EXAMPLES:
     
     # Sync repositories to organization
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0
+    
+    # Sync repositories automatically without prompts
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --yes
     
     # Resume interrupted migration
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --resume
@@ -736,6 +743,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --resume)
             RESUME=true
+            shift
+            ;;
+        --yes)
+            YES=true
             shift
             ;;
         --help)
