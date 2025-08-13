@@ -74,30 +74,64 @@ check_git_status() {
         return 1
     fi
     
-    # Check for uncommitted changes (staged and unstaged)
-    if ! git diff-index --quiet HEAD --; then
+    # Check if we have any commits at all
+    if ! git rev-parse HEAD &>/dev/null; then
         popd &>/dev/null
-        echo "Uncommitted changes detected"
+        echo "No commits found (empty repository)"
         return 1
     fi
     
-    # Check for untracked files
-    local untracked
-    untracked=$(git ls-files --others --exclude-standard)
-    if [[ -n "$untracked" ]]; then
+    # Use git status --porcelain for more reliable checking
+    local status_output
+    status_output=$(git status --porcelain 2>/dev/null)
+    
+    if [[ -n "$status_output" ]]; then
+        # Parse the output to give specific reasons
+        local has_staged=false
+        local has_modified=false
+        local has_untracked=false
+        local untracked_files=()
+        
+        while IFS= read -r line; do
+            local index_status="${line:0:1}"
+            local work_status="${line:1:1}"
+            local filename="${line:3}"
+            
+            if [[ "$index_status" != " " && "$index_status" != "?" ]]; then
+                has_staged=true
+            fi
+            if [[ "$work_status" != " " && "$work_status" != "?" ]]; then
+                has_modified=true
+            fi
+            if [[ "$index_status" == "?" ]]; then
+                has_untracked=true
+                untracked_files+=("$filename")
+            fi
+        done <<< "$status_output"
+        
+        local reason=""
+        if [[ "$has_staged" == true ]]; then
+            reason="Staged changes detected"
+        elif [[ "$has_modified" == true ]]; then
+            reason="Uncommitted changes detected"
+        elif [[ "$has_untracked" == true ]]; then
+            reason="Untracked files detected: ${untracked_files[*]}"
+        else
+            reason="Repository has pending changes"
+        fi
+        
         popd &>/dev/null
-        echo "Untracked files detected: $(echo "$untracked" | tr '\n' ' ')"
+        echo "$reason"
         return 1
     fi
     
-    # Check if we're ahead of remote
+    # Check if we're ahead of remote (only if we have a remote)
     local local_commit remote_commit
     local_commit=$(git rev-parse HEAD 2>/dev/null)
     remote_commit=$(git rev-parse @{u} 2>/dev/null || echo "")
     
     if [[ -n "$remote_commit" ]] && [[ "$local_commit" != "$remote_commit" ]]; then
-        local ahead behind
-        ahead=$(git rev-list --count HEAD..@{u} 2>/dev/null || echo "0")
+        local behind
         behind=$(git rev-list --count @{u}..HEAD 2>/dev/null || echo "0")
         
         if [[ "$behind" -gt 0 ]]; then
