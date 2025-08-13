@@ -1,0 +1,10 @@
+# GitHub sync generated files
+*.log
+*-skipped.txt
+*-completed.txt
+*-state.json
+*-repo-map.json
+
+# Temporary files
+*.tmp
+.DS_Store
