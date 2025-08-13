@@ -29,6 +29,7 @@ DRY_RUN=false
 VERBOSE=false
 YES=false
 BASE_DIR=""
+PRE_CHECK=false
 
 # Colors for output
 RED='\033[0;31m'
@@ -145,7 +146,105 @@ check_git_status() {
     return 0
 }
 
-
+# Pre-check all repositories for issues before processing
+pre_check_repositories() {
+    local search_dir="${1:-.}"
+    log_info "Running pre-check on all repositories..."
+    
+    if [[ ! -f "$REPO_MAP_FILE" ]]; then
+        log_error "Repository map file not found: $REPO_MAP_FILE"
+        return 1
+    fi
+    
+    local repo_map
+    repo_map=$(cat "$REPO_MAP_FILE")
+    
+    local total_repos
+    total_repos=$(echo "$repo_map" | jq length)
+    
+    local clean_repos=()
+    local problematic_repos=()
+    local skip_reasons=()
+    
+    log_info "Checking $total_repos repositories for issues..."
+    echo
+    
+    for i in $(seq 0 $((total_repos - 1))); do
+        local repo_entry
+        repo_entry=$(echo "$repo_map" | jq ".[$i]")
+        
+        local local_path
+        local_path=$(echo "$repo_entry" | jq -r '.local_path')
+        
+        local github_repo_name
+        github_repo_name=$(generate_github_repo_name "$local_path" "$search_dir")
+        
+        printf "Checking %d/%d: %s -> %s ... " $((i + 1)) "$total_repos" "$local_path" "$github_repo_name"
+        
+        # Check git status
+        local git_status_result
+        git_status_result=$(check_git_status "$local_path")
+        if [[ $? -ne 0 ]]; then
+            printf "${RED}SKIP${NC}\n"
+            problematic_repos+=("$local_path")
+            skip_reasons+=("$git_status_result")
+        else
+            printf "${GREEN}OK${NC}\n"
+            clean_repos+=("$local_path")
+        fi
+    done
+    
+    echo
+    log_success "Pre-check completed!"
+    
+    # Report results
+    if [[ ${#clean_repos[@]} -gt 0 ]]; then
+        log_success "Clean repositories (${#clean_repos[@]}): Will be migrated"
+        if [[ $VERBOSE == true ]]; then
+            for repo in "${clean_repos[@]}"; do
+                log_info "  ✅ $repo"
+            done
+        fi
+    fi
+    
+    echo
+    
+    if [[ ${#problematic_repos[@]} -gt 0 ]]; then
+        log_warning "Problematic repositories (${#problematic_repos[@]}): Will be skipped"
+        for i in "${!problematic_repos[@]}"; do
+            log_warning "  ❌ ${problematic_repos[$i]}: ${skip_reasons[$i]}"
+        done
+        
+        echo
+        log_warning "Fix these issues before running the migration, or proceed to skip them."
+        
+        # If this is a standalone pre-check, exit here
+        if [[ "$PRE_CHECK" == true ]]; then
+            return 0
+        fi
+        
+        # In normal mode, ask if user wants to continue
+        if [[ "$YES" == false ]]; then
+            read -p "Continue with migration despite ${#problematic_repos[@]} problematic repositories? (y/N): " -n 1 -r
+            echo
+            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+                log_info "Migration cancelled by user. Fix the issues and try again."
+                return 1
+            fi
+        else
+            log_warning "Auto-continuing with migration (--yes flag used)"
+        fi
+    else
+        log_success "All repositories are clean and ready for migration!"
+        
+        # If this is a standalone pre-check, exit here
+        if [[ "$PRE_CHECK" == true ]]; then
+            return 0
+        fi
+    fi
+    
+    return 0
+}
 
 # Check dependencies
 check_dependencies() {
@@ -749,6 +848,18 @@ main() {
     
     create_repository_map "$search_dir"
     
+    # Run pre-check to identify issues before processing
+    if ! pre_check_repositories "$search_dir"; then
+        return 1
+    fi
+    
+    # If this was a standalone pre-check, exit here
+    if [[ "$PRE_CHECK" == true ]]; then
+        log_info "Pre-check completed. Use the script without --pre-check to run the migration."
+        return 0
+    fi
+    
+    # Ask for final confirmation (unless --yes or --dry-run)
     if [[ $DRY_RUN == false ]] && [[ $YES == false ]]; then
         read -p "Proceed with migration? (y/N): " -n 1 -r
         echo
@@ -798,6 +909,7 @@ OPTIONS:
     --verbose       Enable verbose output
     --yes           Automatically answer yes to prompts (non-interactive mode)
     --base-dir DIR  Use DIR as base directory for repository naming (instead of search directory)
+    --pre-check     Only check repositories for issues, don't migrate (see problematic repos upfront)
     --help          Show this help message
 
 ENVIRONMENT VARIABLES:
@@ -833,6 +945,10 @@ EXAMPLES:
     # Scan deeper but use higher-level base for context
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --base-dir ~/projects ~/projects/team/backend --yes
     # Result: team_backend_api, team_backend_services
+    
+    # Pre-check repositories to see issues before migration
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --pre-check ./academy --verbose
+    # Shows all problematic repos upfront, then exits
 
 GETTING YOUR GITHUB TOKEN:
     1. Go to https://github.com/settings/tokens
@@ -889,6 +1005,10 @@ while [[ $# -gt 0 ]]; do
                 log_error "--base-dir requires a directory path"
                 exit 1
             fi
+            ;;
+        --pre-check)
+            PRE_CHECK=true
+            shift
             ;;
         --help)
             show_help
