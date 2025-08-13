@@ -90,11 +90,50 @@ GITHUB_TOKEN='ghp_xxx' GITHUB_ORG='your-org' ./github-sync/github-sync.sh --resu
 GITHUB_TOKEN='ghp_xxx' GITHUB_ORG='your-org' ./github-sync/github-sync.sh /path/to/repos
 ```
 
-### GitHub Naming Convention Example
+## 📂 Directory Hierarchy & Naming Convention
+
+**Key Concept**: The script preserves your **full directory hierarchy** by converting it into GitHub repository names using hyphens.
+
+### How It Works
+
+1. **Starting Point**: The script uses the directory where you run the command (or specify as an argument) as the "base directory"
+2. **Relative Paths**: For each git repository found, it calculates the relative path from the base directory
+3. **Name Generation**: Converts the relative path to a GitHub-friendly name by replacing `/` with `-`
+
+### Example
+
+**If you run the command from `/Users/john/my-projects/`:**
+```bash
+cd /Users/john/my-projects
+./path/to/github-sync.sh
 ```
-Directory: christina/capture411/homefront/console
-Creates:   christina-capture411-homefront-console (repository)
+
+**Directory structure:**
 ```
+/Users/john/my-projects/
+├── christina/
+│   ├── capture411/
+│   │   ├── homefront/
+│   │   │   └── console/          (.git repo)
+│   │   └── smarty/
+│   │       └── ai-detector/      (.git repo)
+└── personal/
+    └── my-app/                   (.git repo)
+```
+
+**Generated GitHub repository names:**
+- `christina/capture411/homefront/console` → `christina-capture411-homefront-console`
+- `christina/capture411/smarty/ai-detector` → `christina-capture411-smarty-ai-detector`
+- `personal/my-app` → `personal-my-app`
+
+### Specifying a Different Base Directory
+
+```bash
+# Start from a specific directory
+./github-sync.sh /path/to/different/base/directory
+```
+
+This allows you to control exactly what part of your directory structure becomes the repository names.
 
 ## 🔄 GitHub Idempotency Features
 
@@ -125,26 +164,6 @@ rm github-sync/github-sync-completed.txt github-sync/github-sync-state.json
 ```
 
 ## 📊 Command Reference
-
-### GitLab Commands
-```bash
-# Test connection
-GITLAB_TOKEN='token' ./gitlab-sync/test-gitlab-token.sh
-
-# Dry run
-GITLAB_TOKEN='token' GITLAB_USERNAME='user' ./gitlab-sync/gitlab-sync.sh --dry-run
-
-# Real migration
-GITLAB_TOKEN='token' GITLAB_USERNAME='user' ./gitlab-sync/gitlab-sync.sh
-
-# Verbose output
-GITLAB_TOKEN='token' GITLAB_USERNAME='user' ./gitlab-sync/gitlab-sync.sh --verbose
-
-# Help
-./gitlab-sync/gitlab-sync.sh --help
-```
-
-### GitHub Commands
 ```bash
 # Test connection
 GITHUB_TOKEN='token' ./github-sync/test-github-token.sh
@@ -172,11 +191,6 @@ GITHUB_TOKEN='token' GITHUB_ORG='org' ./github-sync/github-sync.sh --verbose
 
 ### Environment Variables
 
-**GitLab:**
-- `GITLAB_TOKEN` - Personal access token (required)
-- `GITLAB_URL` - GitLab instance URL (default: https://gitlab.com)
-- `GITLAB_USERNAME` - Your GitLab username (required)
-
 **GitHub:**
 - `GITHUB_TOKEN` - Personal access token (required)
 - `GITHUB_ORG` - Target organization (optional, defaults to personal account)
@@ -192,16 +206,6 @@ GITHUB_TOKEN='token' GITHUB_ORG='org' ./github-sync/github-sync.sh --verbose
 - `--resume` - Continue from previous incomplete run
 
 ## 🚨 Troubleshooting
-
-### GitLab Issues
-
-**403 Forbidden on Group Creation:**
-- ✅ Use self-hosted GitLab with admin permissions
-- ❌ GitLab.com restricts group creation via API
-
-**SSH Authentication Failed:**
-- Add SSH key to GitLab: Settings → SSH Keys
-- Test: `ssh -T git@your-gitlab.com`
 
 ### GitHub Issues
 
@@ -275,11 +279,6 @@ GITHUB_TOKEN='token' GITHUB_ORG='org' ../github-sync/github-sync.sh --dry-run .
 **Migrate all code from ~/code to GitHub organization:**
 ```bash
 GITHUB_TOKEN='ghp_xxxxxxxxxxxx' GITHUB_ORG='taherbase' ./github-sync/github-sync.sh ~/code
-```
-
-**Migrate specific project to GitLab:**
-```bash
-GITLAB_TOKEN='glpat-xxxxxxxxxxxx' GITLAB_USERNAME='johndoe' GITLAB_URL='https://gitlab.mycompany.com' ./gitlab-sync/gitlab-sync.sh ~/projects/important-project
 ```
 
 **Resume large migration:**
