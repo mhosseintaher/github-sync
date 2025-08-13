@@ -30,6 +30,7 @@ VERBOSE=false
 YES=false
 BASE_DIR=""
 PRE_CHECK=false
+REMOTE_NAME="origin-backup"
 
 # Colors for output
 RED='\033[0;31m'
@@ -636,15 +637,18 @@ migrate_repository() {
         return 1
     fi
     
-    # Remove existing origin remote
-    if git remote get-url origin &>/dev/null; then
-        log_info "Removing existing origin remote"
-        git remote remove origin
+    # Check if remote already exists and remove it
+    if git remote get-url "$REMOTE_NAME" &>/dev/null; then
+        log_info "Removing existing remote: $REMOTE_NAME"
+        git remote remove "$REMOTE_NAME"
     fi
     
-    # Add GitHub remote
-    log_info "Adding GitHub remote: $ssh_url"
-    git remote add origin "$ssh_url"
+    # Add GitHub remote with specified name (preserving original origin)
+    log_info "Adding GitHub remote as '$REMOTE_NAME': $ssh_url"
+    if git remote get-url origin &>/dev/null; then
+        log_info "Preserving existing 'origin' remote"
+    fi
+    git remote add "$REMOTE_NAME" "$ssh_url"
     
     # Get all local and remote branches
     local all_branches=()
@@ -674,20 +678,20 @@ migrate_repository() {
     
     # Push main branch first
     if [[ -n "$main_branch" ]]; then
-        log_info "Pushing main branch: $main_branch"
-        if git checkout "$main_branch" &>/dev/null && git push -u origin "$main_branch" 2>&1; then
+        log_info "Pushing main branch: $main_branch to $REMOTE_NAME"
+        if git checkout "$main_branch" &>/dev/null && git push -u "$REMOTE_NAME" "$main_branch" 2>&1; then
             pushed_branches+=("$main_branch")
-            log_success "Pushed branch: $main_branch"
+            log_success "Pushed branch: $main_branch to $REMOTE_NAME"
         else
             failed_branches+=("$main_branch")
-            log_warning "Failed to push branch: $main_branch"
+            log_warning "Failed to push branch: $main_branch to $REMOTE_NAME"
         fi
     fi
     
     # Push all other branches
     for branch in "${all_branches[@]}"; do
         if [[ "$branch" != "$main_branch" ]] && [[ "$branch" != "origin/$main_branch" ]]; then
-            log_info "Pushing branch: $branch"
+            log_info "Pushing branch: $branch to $REMOTE_NAME"
             
             # Check out the branch (create local tracking branch if it's a remote branch)
             local local_branch="$branch"
@@ -700,12 +704,12 @@ migrate_repository() {
                 git checkout "$branch" &>/dev/null
             fi
             
-            if git push origin "$local_branch" 2>&1; then
+            if git push "$REMOTE_NAME" "$local_branch" 2>&1; then
                 pushed_branches+=("$local_branch")
-                log_success "Pushed branch: $local_branch"
+                log_success "Pushed branch: $local_branch to $REMOTE_NAME"
             else
                 failed_branches+=("$local_branch")
-                log_warning "Failed to push branch: $local_branch"
+                log_warning "Failed to push branch: $local_branch to $REMOTE_NAME"
             fi
         fi
     done
@@ -835,6 +839,7 @@ main() {
     if [[ -n "$BASE_DIR" ]]; then
         log_info "Base directory for naming: $BASE_DIR"
     fi
+    log_info "Remote name for GitHub: $REMOTE_NAME"
     log_info "GitHub API: $GITHUB_API_URL"
     if [[ -n "$GITHUB_ORG" ]]; then
         log_info "Target Organization: $GITHUB_ORG"
@@ -898,6 +903,7 @@ DESCRIPTION:
     - Detailed skip logging with specific reasons
     - All repositories are created as private by default
     - SSH is used for Git operations
+    - Preserves existing 'origin' remote, adds GitHub as configurable remote (default: origin-backup)
 
     - Dry-run mode for testing before actual sync
 
@@ -910,6 +916,7 @@ OPTIONS:
     --yes           Automatically answer yes to prompts (non-interactive mode)
     --base-dir DIR  Use DIR as base directory for repository naming (instead of search directory)
     --pre-check     Only check repositories for issues, don't migrate (aborts if any issues found)
+    --remote-name NAME  Use NAME as remote name for GitHub (default: origin-backup)
     --help          Show this help message
 
 ENVIRONMENT VARIABLES:
@@ -949,6 +956,10 @@ EXAMPLES:
     # Pre-check repositories to see issues before migration
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --pre-check ./academy --verbose
     # Shows all problematic repos upfront, then exits
+    
+    # Use custom remote name instead of default origin-backup
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --remote-name github-backup ./academy --yes
+    # Preserves 'origin', adds GitHub as 'github-backup'
 
 GETTING YOUR GITHUB TOKEN:
     1. Go to https://github.com/settings/tokens
@@ -1009,6 +1020,15 @@ while [[ $# -gt 0 ]]; do
         --pre-check)
             PRE_CHECK=true
             shift
+            ;;
+        --remote-name)
+            if [[ -n "${2:-}" ]] && [[ ! "$2" =~ ^- ]]; then
+                REMOTE_NAME="$2"
+                shift 2
+            else
+                log_error "--remote-name requires a remote name"
+                exit 1
+            fi
             ;;
         --help)
             show_help
