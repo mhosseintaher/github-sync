@@ -216,24 +216,24 @@ pre_check_repositories() {
         done
         
         echo
-        log_warning "Fix these issues before running the migration, or proceed to skip them."
+        log_error "Migration aborted due to problematic repositories."
+        log_error "Fix these issues before running the migration:"
+        echo
+        for i in "${!problematic_repos[@]}"; do
+            log_error "  Fix: ${problematic_repos[$i]}"
+            log_error "       Issue: ${skip_reasons[$i]}"
+        done
+        echo
         
         # If this is a standalone pre-check, exit here
         if [[ "$PRE_CHECK" == true ]]; then
-            return 0
+            log_info "Pre-check completed. Fix the issues above and try again."
+            return 1
         fi
         
-        # In normal mode, ask if user wants to continue
-        if [[ "$YES" == false ]]; then
-            read -p "Continue with migration despite ${#problematic_repos[@]} problematic repositories? (y/N): " -n 1 -r
-            echo
-            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                log_info "Migration cancelled by user. Fix the issues and try again."
-                return 1
-            fi
-        else
-            log_warning "Auto-continuing with migration (--yes flag used)"
-        fi
+        # In normal mode, always abort when there are problems
+        log_error "All repositories must be clean before migration can proceed."
+        return 1
     else
         log_success "All repositories are clean and ready for migration!"
         
@@ -892,7 +892,7 @@ DESCRIPTION:
     - Smart directory structure preservation using underscores (_) for path separation
     - Preserves existing dashes (-) and underscores (_) in folder names
     - Intelligent base directory handling for consistent naming
-    - Comprehensive git status checking (skips repos with uncommitted/untracked changes)
+    - Comprehensive git status checking (aborts migration if any repo has issues)
     - Pushes ALL branches (local and remote tracking branches)
     - Always starts fresh - prompts to delete existing log files (or auto-deletes with --yes)
     - Detailed skip logging with specific reasons
@@ -909,7 +909,7 @@ OPTIONS:
     --verbose       Enable verbose output
     --yes           Automatically answer yes to prompts (non-interactive mode)
     --base-dir DIR  Use DIR as base directory for repository naming (instead of search directory)
-    --pre-check     Only check repositories for issues, don't migrate (see problematic repos upfront)
+    --pre-check     Only check repositories for issues, don't migrate (aborts if any issues found)
     --help          Show this help message
 
 ENVIRONMENT VARIABLES:
