@@ -28,6 +28,7 @@ GITHUB_USERNAME="${GITHUB_USERNAME:-}"
 DRY_RUN=false
 VERBOSE=false
 YES=false
+BASE_DIR=""
 
 # Colors for output
 RED='\033[0;31m'
@@ -259,26 +260,50 @@ find_git_repositories() {
 # Generate GitHub repository name from directory structure
 generate_github_repo_name() {
     local repo_path="$1"
-    local base_path="$2"
+    local search_path="$2"
     
     # Get absolute paths for consistent handling
-    local abs_base abs_repo
-    abs_base=$(cd "$base_path" 2>/dev/null && pwd || echo "$base_path")
+    local abs_repo
     abs_repo=$(cd "$repo_path" 2>/dev/null && pwd || echo "$repo_path")
     
-    # Get relative path from base directory
-    local rel_path="${abs_repo#$abs_base/}"
+    local rel_path
     
-    # If paths are the same, it means repo is in base directory
-    if [[ "$rel_path" == "$abs_repo" ]]; then
-        rel_path=$(basename "$repo_path")
-    fi
-    
-    # If the relative path doesn't include directory structure (single dir name),
-    # and we're not at the root level, include the immediate parent directory
-    if [[ "$rel_path" == "$(basename "$repo_path")" ]] && [[ "$abs_base" != "$abs_repo" ]]; then
-        local parent_dir=$(basename "$abs_base")
-        rel_path="${parent_dir}/${rel_path}"
+    if [[ -n "$BASE_DIR" ]]; then
+        # Use specified base directory - calculate path relative to base directory
+        local effective_base
+        effective_base=$(cd "$BASE_DIR" 2>/dev/null && pwd || echo "$BASE_DIR")
+        
+        if [[ $VERBOSE == true ]]; then
+            log_info "Using specified base directory: $effective_base"
+        fi
+        
+        # Get path relative to base directory
+        rel_path="${abs_repo#$effective_base/}"
+        
+        # If repo is not under base directory, fall back to basename
+        if [[ "$rel_path" == "$abs_repo" ]]; then
+            log_warning "Repository $repo_path is outside base directory $BASE_DIR"
+            rel_path=$(basename "$repo_path")
+        fi
+    else
+        # Original logic - use search path as base
+        local search_base
+        search_base=$(cd "$search_path" 2>/dev/null && pwd || echo "$search_path")
+        
+        # Get relative path from search directory
+        rel_path="${abs_repo#$search_base/}"
+        
+        # If paths are the same, it means repo is in search directory
+        if [[ "$rel_path" == "$abs_repo" ]]; then
+            rel_path=$(basename "$repo_path")
+        fi
+        
+        # If the relative path doesn't include directory structure (single dir name),
+        # and we're not at the root level, include the immediate parent directory
+        if [[ "$rel_path" == "$(basename "$repo_path")" ]] && [[ "$search_base" != "$abs_repo" ]]; then
+            local parent_dir=$(basename "$search_base")
+            rel_path="${parent_dir}/${rel_path}"
+        fi
     fi
     
     # Convert path to GitHub-friendly repository name
@@ -674,6 +699,9 @@ main() {
     
     log_info "GitHub Repository Sync Script Starting..."
     log_info "Search directory: $search_dir"
+    if [[ -n "$BASE_DIR" ]]; then
+        log_info "Base directory for naming: $BASE_DIR"
+    fi
     log_info "GitHub API: $GITHUB_API_URL"
     if [[ -n "$GITHUB_ORG" ]]; then
         log_info "Target Organization: $GITHUB_ORG"
@@ -735,6 +763,7 @@ OPTIONS:
     --dry-run       Show what would be done without making changes
     --verbose       Enable verbose output
     --yes           Automatically answer yes to prompts (non-interactive mode)
+    --base-dir DIR  Use DIR as base directory for repository naming (instead of search directory)
     --help          Show this help message
 
 ENVIRONMENT VARIABLES:
@@ -761,6 +790,15 @@ EXAMPLES:
     
     # Sync from specific directory with verbose output
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --verbose /path/to/repos
+    
+    # Use custom base directory for clean naming
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --base-dir ~/code ./academy --yes
+    # Scans ./academy but names repos relative to ~/code
+    # Result: academy_legecy_app (instead of just legecy_app)
+    
+    # Scan deeper but use higher-level base for context
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --base-dir ~/projects ~/projects/team/backend --yes
+    # Result: team_backend_api, team_backend_services
 
 GETTING YOUR GITHUB TOKEN:
     1. Go to https://github.com/settings/tokens
@@ -778,11 +816,12 @@ NAMING CONVENTION:
     - christina/capture411/services/opportunity -> christina_capture411_services_opportunity
     
     BASE DIRECTORY HANDLING:
-    - When targeting a subdirectory, the immediate parent is included in the name:
+    - Default behavior: Uses search directory as base for naming
       ./academy/legecy_app -> academy_legecy_app
       ./academy/new-project -> academy_new-project
-    - When targeting from a parent directory, full hierarchy is preserved:
-      ./code/academy/legecy_app -> code_academy_legecy_app
+    - With --base-dir: Uses specified directory as base for naming
+      --base-dir ~/code searching ./academy/legecy_app -> academy_legecy_app
+      --base-dir ~/projects searching ~/projects/team/app -> team_app
     
     FORMATTING RULES:
     - Directory separators (/) are replaced with underscores (_)
@@ -807,6 +846,15 @@ while [[ $# -gt 0 ]]; do
         --yes)
             YES=true
             shift
+            ;;
+        --base-dir)
+            if [[ -n "${2:-}" ]] && [[ ! "$2" =~ ^- ]]; then
+                BASE_DIR="$2"
+                shift 2
+            else
+                log_error "--base-dir requires a directory path"
+                exit 1
+            fi
             ;;
         --help)
             show_help
