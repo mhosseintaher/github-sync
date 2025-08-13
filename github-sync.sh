@@ -17,8 +17,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKIP_FILE="${SCRIPT_DIR}/github-sync-skipped.txt"
 LOG_FILE="${SCRIPT_DIR}/github-sync.log"
 REPO_MAP_FILE="${SCRIPT_DIR}/github-sync-repo-map.json"
-COMPLETED_FILE="${SCRIPT_DIR}/github-sync-completed.txt"
-STATE_FILE="${SCRIPT_DIR}/github-sync-state.json"
 
 # GitHub configuration
 GITHUB_API_URL="https://api.github.com"
@@ -29,7 +27,6 @@ GITHUB_USERNAME="${GITHUB_USERNAME:-}"
 # Script flags
 DRY_RUN=false
 VERBOSE=false
-RESUME=false
 YES=false
 
 # Colors for output
@@ -65,44 +62,55 @@ log_skip() {
     log_warning "SKIPPED: ${1}"
 }
 
-log_completed() {
-    echo "${1}" >> "${COMPLETED_FILE}"
-    log_success "COMPLETED: ${1}"
-}
 
-# Check if repository was already processed
-is_repo_completed() {
+
+# Check if repository has uncommitted or untracked changes
+check_git_status() {
     local repo_path="$1"
-    [[ -f "$COMPLETED_FILE" ]] && grep -Fxq "$repo_path" "$COMPLETED_FILE"
-}
-
-# Save current state
-save_state() {
-    local current_index="$1"
-    local total_repos="$2"
-    local search_dir="$3"
     
-    jq -n \
-        --arg current_index "$current_index" \
-        --arg total_repos "$total_repos" \
-        --arg search_dir "$search_dir" \
-        --arg timestamp "$(date -Iseconds)" \
-        '{
-            current_index: ($current_index | tonumber),
-            total_repos: ($total_repos | tonumber),
-            search_dir: $search_dir,
-            timestamp: $timestamp
-        }' > "$STATE_FILE"
+    if ! pushd "$repo_path" &>/dev/null; then
+        echo "Cannot access directory"
+        return 1
+    fi
+    
+    # Check for uncommitted changes (staged and unstaged)
+    if ! git diff-index --quiet HEAD --; then
+        popd &>/dev/null
+        echo "Uncommitted changes detected"
+        return 1
+    fi
+    
+    # Check for untracked files
+    local untracked
+    untracked=$(git ls-files --others --exclude-standard)
+    if [[ -n "$untracked" ]]; then
+        popd &>/dev/null
+        echo "Untracked files detected: $(echo "$untracked" | tr '\n' ' ')"
+        return 1
+    fi
+    
+    # Check if we're ahead of remote
+    local local_commit remote_commit
+    local_commit=$(git rev-parse HEAD 2>/dev/null)
+    remote_commit=$(git rev-parse @{u} 2>/dev/null || echo "")
+    
+    if [[ -n "$remote_commit" ]] && [[ "$local_commit" != "$remote_commit" ]]; then
+        local ahead behind
+        ahead=$(git rev-list --count HEAD..@{u} 2>/dev/null || echo "0")
+        behind=$(git rev-list --count @{u}..HEAD 2>/dev/null || echo "0")
+        
+        if [[ "$behind" -gt 0 ]]; then
+            popd &>/dev/null
+            echo "Local branch is $behind commits ahead of remote"
+            return 1
+        fi
+    fi
+    
+    popd &>/dev/null
+    return 0
 }
 
-# Load previous state
-load_state() {
-    if [[ -f "$STATE_FILE" ]]; then
-        cat "$STATE_FILE"
-    else
-        echo "{}"
-    fi
-}
+
 
 # Check dependencies
 check_dependencies() {
@@ -253,30 +261,33 @@ generate_github_repo_name() {
     local repo_path="$1"
     local base_path="$2"
     
+    # Get absolute paths for consistent handling
+    local abs_base abs_repo
+    abs_base=$(cd "$base_path" 2>/dev/null && pwd || echo "$base_path")
+    abs_repo=$(cd "$repo_path" 2>/dev/null && pwd || echo "$repo_path")
+    
     # Get relative path from base directory
-    local rel_path
-    if command -v realpath &>/dev/null && realpath --help 2>&1 | grep -q -- "--relative-to"; then
-        # GNU realpath (Linux)
-        rel_path=$(realpath --relative-to="$base_path" "$repo_path")
-    else
-        # macOS fallback
-        local abs_base abs_repo
-        abs_base=$(cd "$base_path" 2>/dev/null && pwd || echo "$base_path")
-        abs_repo=$(cd "$repo_path" 2>/dev/null && pwd || echo "$repo_path")
-        rel_path="${abs_repo#$abs_base/}"
-        # If paths are the same, it means repo is in base directory
-        if [[ "$rel_path" == "$abs_repo" ]]; then
-            rel_path=$(basename "$repo_path")
-        fi
+    local rel_path="${abs_repo#$abs_base/}"
+    
+    # If paths are the same, it means repo is in base directory
+    if [[ "$rel_path" == "$abs_repo" ]]; then
+        rel_path=$(basename "$repo_path")
+    fi
+    
+    # If the relative path doesn't include directory structure (single dir name),
+    # and we're not at the root level, include the immediate parent directory
+    if [[ "$rel_path" == "$(basename "$repo_path")" ]] && [[ "$abs_base" != "$abs_repo" ]]; then
+        local parent_dir=$(basename "$abs_base")
+        rel_path="${parent_dir}/${rel_path}"
     fi
     
     # Convert path to GitHub-friendly repository name
-    # Replace directory separators with hyphens and clean up
+    # Replace directory separators with underscores and clean up
     local repo_name
-    repo_name=$(echo "$rel_path" | tr '/' '-' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9\-]/-/g' | sed 's/--*/-/g' | sed 's/^-//; s/-$//')
+    repo_name=$(echo "$rel_path" | tr '/' '_' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/_/g' | sed 's/__*/_/g' | sed 's/^_//; s/_$//')
     
-    # Ensure it's a valid GitHub repo name (no leading/trailing hyphens, max length)
-    repo_name=$(echo "$repo_name" | sed 's/^-*//; s/-*$//')
+    # Ensure it's a valid GitHub repo name (no leading/trailing underscores, max length)
+    repo_name=$(echo "$repo_name" | sed 's/^_*//; s/_*$//')
     
     # Truncate if too long (GitHub limit is 100 chars)
     if [[ ${#repo_name} -gt 100 ]]; then
@@ -439,6 +450,14 @@ migrate_repository() {
     
     log_info "Migrating repository: $local_path -> $github_repo_name"
     
+    # Check git status before proceeding
+    local git_status_result
+    git_status_result=$(check_git_status "$local_path")
+    if [[ $? -ne 0 ]]; then
+        log_skip "Repository: $local_path ($git_status_result)"
+        return 1
+    fi
+    
     # Create repository (capture output properly)
     local ssh_url
     ssh_url=$(create_github_repository "$github_repo_name" 2>/dev/null)
@@ -469,12 +488,19 @@ migrate_repository() {
     log_info "Adding GitHub remote: $ssh_url"
     git remote add origin "$ssh_url"
     
-    # Push all branches
-    local main_branch=""
-    local pushed_branches=()
+    # Get all local and remote branches
+    local all_branches=()
+    while IFS= read -r branch; do
+        if [[ -n "$branch" ]]; then
+            all_branches+=("$branch")
+        fi
+    done < <(git branch -a | grep -v HEAD | sed 's/^\* //; s/^  //; s/remotes\/origin\///g' | sort -u)
+    
+    log_info "Found branches: ${all_branches[*]}"
     
     # Determine main branch (main, master, or first branch)
-    for branch in $branches; do
+    local main_branch=""
+    for branch in "${all_branches[@]}"; do
         if [[ "$branch" == "main" || "$branch" == "master" ]]; then
             main_branch="$branch"
             break
@@ -482,29 +508,46 @@ migrate_repository() {
     done
     
     if [[ -z "$main_branch" ]]; then
-        main_branch=$(echo "$branches" | head -n1)
+        main_branch="${all_branches[0]}"
     fi
+    
+    local pushed_branches=()
+    local failed_branches=()
     
     # Push main branch first
     if [[ -n "$main_branch" ]]; then
         log_info "Pushing main branch: $main_branch"
-        if git push -u origin "$main_branch"; then
+        if git checkout "$main_branch" &>/dev/null && git push -u origin "$main_branch" 2>&1; then
             pushed_branches+=("$main_branch")
             log_success "Pushed branch: $main_branch"
         else
+            failed_branches+=("$main_branch")
             log_warning "Failed to push branch: $main_branch"
         fi
     fi
     
-    # Push other branches
-    for branch in $branches; do
-        if [[ "$branch" != "$main_branch" ]]; then
+    # Push all other branches
+    for branch in "${all_branches[@]}"; do
+        if [[ "$branch" != "$main_branch" ]] && [[ "$branch" != "origin/$main_branch" ]]; then
             log_info "Pushing branch: $branch"
-            if git push origin "$branch"; then
-                pushed_branches+=("$branch")
-                log_success "Pushed branch: $branch"
+            
+            # Check out the branch (create local tracking branch if it's a remote branch)
+            local local_branch="$branch"
+            if [[ "$branch" == origin/* ]]; then
+                local_branch="${branch#origin/}"
+                if ! git checkout -b "$local_branch" "$branch" &>/dev/null; then
+                    git checkout "$local_branch" &>/dev/null
+                fi
             else
-                log_warning "Failed to push branch: $branch"
+                git checkout "$branch" &>/dev/null
+            fi
+            
+            if git push origin "$local_branch" 2>&1; then
+                pushed_branches+=("$local_branch")
+                log_success "Pushed branch: $local_branch"
+            else
+                failed_branches+=("$local_branch")
+                log_warning "Failed to push branch: $local_branch"
             fi
         fi
     done
@@ -513,13 +556,17 @@ migrate_repository() {
     
     log_success "Migration completed for: $local_path"
     if [[ ${#pushed_branches[@]} -gt 0 ]]; then
-        log_info "Pushed branches: ${pushed_branches[*]}"
-    else
-        log_warning "No branches were successfully pushed"
+        log_info "Successfully pushed branches: ${pushed_branches[*]}"
     fi
     
-    # Mark as completed
-    log_completed "$local_path"
+    if [[ ${#failed_branches[@]} -gt 0 ]]; then
+        log_warning "Failed to push branches: ${failed_branches[*]}"
+    fi
+    
+    if [[ ${#pushed_branches[@]} -eq 0 ]]; then
+        log_warning "No branches were successfully pushed"
+        return 1
+    fi
     
     return 0
 }
@@ -539,56 +586,19 @@ process_repositories() {
     local total_repos
     total_repos=$(echo "$repo_map" | jq length)
     
-    # Check for resume
-    local start_index=0
-    local state
-    state=$(load_state)
-    
-    if [[ "$RESUME" == true ]] && [[ -f "$COMPLETED_FILE" ]]; then
-        local completed_count
-        completed_count=$(wc -l < "$COMPLETED_FILE" 2>/dev/null || echo "0")
-        start_index=$completed_count
-        log_info "Resuming from repository $((start_index + 1))/$total_repos"
-        log_info "Already completed: $completed_count repositories"
-    elif [[ -f "$COMPLETED_FILE" ]]; then
-        local completed_count
-        completed_count=$(wc -l < "$COMPLETED_FILE" 2>/dev/null || echo "0")
-        if [[ $completed_count -gt 0 ]] && [[ "$DRY_RUN" == false ]]; then
-            log_warning "Found $completed_count completed repositories from previous run"
-            log_warning "Use --resume to continue from where you left off, or delete $COMPLETED_FILE to start fresh"
-            read -p "Continue anyway and potentially re-process completed repos? (y/N): " -n 1 -r
-            echo
-            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-                log_info "Migration cancelled. Use --resume flag to continue from previous state."
-                return 0
-            fi
-        fi
-    fi
-    
-    log_info "Processing $total_repos repositories (starting from $((start_index + 1)))..."
+    log_info "Processing $total_repos repositories..."
     
     local success_count=0
     local skip_count=0
-    local already_completed_count=0
     
-    for i in $(seq $start_index $((total_repos - 1))); do
+    for i in $(seq 0 $((total_repos - 1))); do
         local repo_entry
         repo_entry=$(echo "$repo_map" | jq ".[$i]")
         
         local local_path
         local_path=$(echo "$repo_entry" | jq -r '.local_path')
         
-        # Check if already completed
-        if is_repo_completed "$local_path"; then
-            log_info "Repository $((i + 1))/$total_repos: $local_path [ALREADY COMPLETED]"
-            ((already_completed_count++))
-            continue
-        fi
-        
         log_info "Processing repository $((i + 1))/$total_repos: $local_path"
-        
-        # Save current progress
-        save_state "$i" "$total_repos" "$(dirname "$REPO_MAP_FILE")"
         
         if migrate_repository "$repo_entry"; then
             ((success_count++))
@@ -606,17 +616,8 @@ process_repositories() {
     
     log_success "Migration completed!"
     log_info "Successfully migrated: $success_count repositories"
-    if [[ $already_completed_count -gt 0 ]]; then
-        log_info "Already completed: $already_completed_count repositories"
-    fi
     if [[ $skip_count -gt 0 ]]; then
         log_warning "Skipped: $skip_count repositories (see $SKIP_FILE)"
-    fi
-    
-    # Clean up state file on successful completion
-    if [[ $skip_count -eq 0 ]] && [[ "$DRY_RUN" == false ]]; then
-        rm -f "$STATE_FILE"
-        log_info "All repositories processed successfully. State file cleaned up."
     fi
 }
 
@@ -624,15 +625,52 @@ process_repositories() {
 main() {
     local search_dir="${1:-.}"
     
-    # Initialize log files (but preserve completed file for resume functionality)
-    if [[ "$RESUME" != true ]]; then
-        : > "$LOG_FILE"
-        : > "$SKIP_FILE"
-        # Don't clear completed file - let the process_repositories function handle it
-    else
-        # Append to existing log when resuming
-        echo "=== RESUMING MIGRATION ===" >> "$LOG_FILE"
+    # Handle existing log files - ask user before deleting
+    local files_exist=false
+    local existing_files=()
+    
+    if [[ -f "$LOG_FILE" ]]; then
+        files_exist=true
+        existing_files+=("$LOG_FILE")
     fi
+    if [[ -f "$SKIP_FILE" ]]; then
+        files_exist=true
+        existing_files+=("$SKIP_FILE")
+    fi
+    if [[ -f "$REPO_MAP_FILE" ]]; then
+        files_exist=true
+        existing_files+=("$REPO_MAP_FILE")
+    fi
+    
+    if [[ "$files_exist" == true ]]; then
+        log_warning "Found existing log files from previous runs:"
+        for file in "${existing_files[@]}"; do
+            log_warning "  - $file"
+        done
+        
+        if [[ "$YES" == false ]]; then
+            log_warning "Starting fresh will delete these files."
+            read -p "Delete existing log files and start fresh? (y/N): " -n 1 -r
+            echo
+            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+                log_info "Migration cancelled by user."
+                return 0
+            fi
+        else
+            log_warning "Auto-deleting existing log files (--yes flag used)"
+        fi
+        
+        # Delete the files
+        for file in "${existing_files[@]}"; do
+            rm -f "$file"
+            log_info "Deleted: $file"
+        done
+        log_success "Starting fresh - all previous log files deleted"
+    fi
+    
+    # Initialize fresh log files
+    local timestamp=$(date -Iseconds)
+    echo "=== MIGRATION STARTED: $timestamp ===" > "$LOG_FILE"
     
     log_info "GitHub Repository Sync Script Starting..."
     log_info "Search directory: $search_dir"
@@ -677,10 +715,18 @@ DESCRIPTION:
     Recursively discovers git repositories and syncs them to GitHub with proper 
     naming conventions since GitHub doesn't have subgroups like GitLab.
     
-    Directory structure is preserved using repository naming:
-    - christina/capture411/homefront/console -> christina-capture411-homefront-console
+    Features:
+    - Smart directory structure preservation using underscores (_) for path separation
+    - Preserves existing dashes (-) and underscores (_) in folder names
+    - Intelligent base directory handling for consistent naming
+    - Comprehensive git status checking (skips repos with uncommitted/untracked changes)
+    - Pushes ALL branches (local and remote tracking branches)
+    - Always starts fresh - prompts to delete existing log files (or auto-deletes with --yes)
+    - Detailed skip logging with specific reasons
     - All repositories are created as private by default
     - SSH is used for Git operations
+
+    - Dry-run mode for testing before actual sync
 
 USAGE:
     $0 [OPTIONS] [SEARCH_DIRECTORY]
@@ -688,7 +734,6 @@ USAGE:
 OPTIONS:
     --dry-run       Show what would be done without making changes
     --verbose       Enable verbose output
-    --resume        Resume from previous incomplete run
     --yes           Automatically answer yes to prompts (non-interactive mode)
     --help          Show this help message
 
@@ -703,11 +748,16 @@ EXAMPLES:
     # Sync repositories to organization
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0
     
-    # Sync repositories automatically without prompts
+    # Sync repositories automatically without prompts (auto-deletes old logs)
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --yes
     
-    # Resume interrupted migration
-    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --resume
+    # Sync specific subdirectory (includes parent in name)
+    GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 ./academy --yes --verbose
+    # Results: academy_legecy_app, academy_new-project
+    
+    # Sync from parent directory (preserves full hierarchy)
+    cd parent && GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 ./code/academy --yes
+    # Results: code_academy_legecy_app, code_academy_new-project
     
     # Sync from specific directory with verbose output
     GITHUB_TOKEN=ghp_xxx GITHUB_ORG=myorg $0 --verbose /path/to/repos
@@ -723,9 +773,22 @@ GETTING YOUR GITHUB TOKEN:
 
 NAMING CONVENTION:
     Since GitHub doesn't support subgroups, directory hierarchy is flattened:
-    - christina/capture411/smarty/ai-cui-detector -> christina-capture411-smarty-ai-cui-detector
-    - christina/capture411/homefront/console -> christina-capture411-homefront-console
-    - christina/capture411/services/opportunity -> christina-capture411-services-opportunity
+    - christina/capture411/smarty/ai-cui-detector -> christina_capture411_smarty_ai-cui-detector
+    - christina/capture411/homefront/console -> christina_capture411_homefront_console
+    - christina/capture411/services/opportunity -> christina_capture411_services_opportunity
+    
+    BASE DIRECTORY HANDLING:
+    - When targeting a subdirectory, the immediate parent is included in the name:
+      ./academy/legecy_app -> academy_legecy_app
+      ./academy/new-project -> academy_new-project
+    - When targeting from a parent directory, full hierarchy is preserved:
+      ./code/academy/legecy_app -> code_academy_legecy_app
+    
+    FORMATTING RULES:
+    - Directory separators (/) are replaced with underscores (_)
+    - Existing dashes (-) and underscores (_) in folder names are preserved
+    - Names are converted to lowercase
+    - Invalid characters are replaced with underscores
 
 EOF
 }
@@ -739,10 +802,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --verbose)
             VERBOSE=true
-            shift
-            ;;
-        --resume)
-            RESUME=true
             shift
             ;;
         --yes)
